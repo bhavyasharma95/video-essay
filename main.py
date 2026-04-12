@@ -4,7 +4,6 @@ import tempfile
 import subprocess
 import httpx
 import asyncio
-import io
 import urllib.parse
 from fastapi import FastAPI, Query, BackgroundTasks
 from fastapi.responses import JSONResponse
@@ -31,8 +30,8 @@ FULL_OVERLAY_RADIUS    = 24
 
 # ─── Reddit constants ─────────────────────────────────────────────────────────
 REDDIT_JSON_URL         = "https://www.reddit.com/r/{subreddit}/.json"
-REDDIT_POST_SLICE_START = 2    # index 2 (3rd post, 0-based)
-REDDIT_POST_SLICE_END   = 20   # inclusive upper bound index
+REDDIT_POST_SLICE_START = 2
+REDDIT_POST_SLICE_END   = 20
 DEFAULT_SUBREDDIT       = "dankvideos"
 DEFAULT_CLIP_SECONDS    = 5.0
 REDDIT_HEADERS          = {"User-Agent": "Mozilla/5.0 (compatible; PhotoEssayBot/1.0)"}
@@ -112,8 +111,8 @@ def get_pivot_index(word: str) -> int:
 
 
 def find_font(size: int, lang: str = "en") -> ImageFont.FreeTypeFont:
-    indic_langs  = {"hi", "mr", "ne", "sa", "mai", "kok"}
-    other_indic  = {"bn", "gu", "ta", "te", "ur", "pa", "si", "km", "lo", "my"}
+    indic_langs = {"hi", "mr", "ne", "sa", "mai", "kok"}
+    other_indic = {"bn", "gu", "ta", "te", "ur", "pa", "si", "km", "lo", "my"}
     if lang in indic_langs:
         candidates = [
             "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
@@ -169,17 +168,13 @@ def _th(draw, font) -> int:
     return b[3] - b[1]
 
 
-# ─── Render one RGBA overlay frame (transparent background) ──────────────────
-#
-# KEY MEMORY OPTIMISATION: frames are rendered onto a TRANSPARENT RGBA canvas
-# and immediately piped into ffmpeg one at a time. Python never holds more than
-# ONE frame in memory simultaneously. ffmpeg composites the overlay stream onto
-# the background video entirely in C — no frame list, no numpy accumulation.
+# ─── Render one RGBA overlay frame ────────────────────────────────────────────
 
 def render_overlay_frame(word: str, font, lang: str = "en") -> Image.Image:
     """
-    Return one RGBA PIL Image with transparent background — only the dark pill
-    and coloured text are opaque.
+    Return one RGBA PIL Image — fully transparent except for the dark pill
+    and coloured pivot text.  This is piped raw into ffmpeg; alpha is preserved
+    in the pipe because we never write it to a file (libx264 drops alpha).
     """
     is_phrase = " " in word
     if is_phrase:
@@ -201,7 +196,6 @@ def render_overlay_frame(word: str, font, lang: str = "en") -> Image.Image:
 
     frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))  # fully transparent
     draw  = ImageDraw.Draw(frame)
-
     draw.rounded_rectangle(
         [pill_x, pill_y, pill_x + pill_w, pill_y + pill_h],
         radius=FULL_OVERLAY_RADIUS,
@@ -256,32 +250,60 @@ def render_overlay_frame(word: str, font, lang: str = "en") -> Image.Image:
     return frame
 
 
-# ─── Overlay video writer (streams frames one at a time via ffmpeg pipe) ──────
+# ─── Single-pass composite: pipe RGBA overlay directly into ffmpeg ────────────
+#
+# ROOT CAUSE OF DARK BACKGROUND BUG:
+#   libx264 does NOT support yuva420p — it silently drops alpha and writes an
+#   opaque black video.  Saving overlay.mp4 and compositing it in a second pass
+#   therefore overlays solid black, hiding the background completely.
+#
+# FIX:
+#   Never write the overlay to a file.  Instead pipe RGBA bytes as input 1
+#   into a SINGLE ffmpeg command that also reads the background video as input 0.
+#   ffmpeg's overlay filter receives live RGBA data with full alpha intact,
+#   composites on the fly, and encodes the final video — no intermediate file,
+#   no alpha loss, and one fewer encode/decode cycle.
 
-def create_overlay_video(
-    words: list[str], wpm: int, output_path: str, lang: str = "en"
+def composite_video_single_pass(
+    bg_path: str,
+    words: list[str],
+    wpm: int,
+    output_path: str,
+    lang: str = "en",
 ) -> bool:
     """
-    Write a silent RGBA overlay video by streaming raw frames through an ffmpeg
-    stdin pipe.  Only ONE PIL Image lives in memory at any moment.
+    Render word-flash overlays and composite them onto bg_path in one ffmpeg
+    invocation.  RGBA frames are streamed through stdin (pipe:3) so alpha is
+    never serialised to disk and never lost.
+
+    ffmpeg inputs:
+      -i bg_path          → [0:v]  background video
+      -i pipe:3           → [1:v]  live RGBA overlay stream via stdin
+    filter: [0:v][1:v]overlay=0:0:format=auto  →  composites correctly
     """
     font            = find_font(FONT_SIZE, lang)
     frames_per_word = max(1, round(FPS * 60.0 / wpm))
 
     cmd = [
         "ffmpeg", "-y",
+        # ── Input 0: background video ──────────────────────────────────────
+        "-i", bg_path,
+        # ── Input 1: RGBA overlay frames piped via stdin ───────────────────
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{WIDTH}x{HEIGHT}",
         "-pix_fmt", "rgba",
         "-r", str(FPS),
         "-i", "pipe:0",
+        # ── Composite: bg under transparent overlay ────────────────────────
+        "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto",
         "-c:v", "libx264",
-        "-pix_fmt", "yuva420p",
-        "-preset", "ultrafast",
-        "-crf", "18",
+        "-preset", "fast",
+        "-crf", "23",
+        "-an",
         output_path,
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for word in words:
             raw = render_overlay_frame(word, font, lang).tobytes()
@@ -293,9 +315,45 @@ def create_overlay_video(
         proc.wait()
 
     if proc.returncode != 0:
-        print(f"[overlay] ffmpeg exited {proc.returncode}")
+        print(f"[ffmpeg] composite error:\n{proc.stderr.read().decode()[-600:]}")
         return False
+
+    print(f"[ffmpeg] composite OK → {output_path}")
     return True
+
+
+# ─── Plain fallback (no background video) ────────────────────────────────────
+
+def create_video_plain(
+    words: list[str], wpm: int, output_path: str, lang: str = "en"
+) -> bool:
+    """Stream plain black-background word-flash frames via ffmpeg pipe."""
+    font            = find_font(FONT_SIZE, lang)
+    frames_per_word = max(1, round(FPS * 60.0 / wpm))
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-s", f"{WIDTH}x{HEIGHT}", "-pix_fmt", "rgb24",
+        "-r", str(FPS), "-i", "pipe:0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        output_path,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for word in words:
+            img  = Image.new("RGB", (WIDTH, HEIGHT), BG_COLOR)
+            draw = ImageDraw.Draw(img)
+            bb   = draw.textbbox((0, 0), word, font=font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            draw.text(((WIDTH - tw) // 2, (HEIGHT - th) // 2), word, font=font, fill=TEXT_COLOR)
+            raw = img.tobytes()
+            for _ in range(frames_per_word):
+                proc.stdin.write(raw)
+        proc.stdin.close()
+        proc.wait()
+    except BrokenPipeError:
+        proc.wait()
+    return proc.returncode == 0
 
 
 # ─── Reddit video fetching ────────────────────────────────────────────────────
@@ -317,8 +375,9 @@ async def fetch_reddit_video_urls(subreddit: str) -> list[str]:
             vid  = (post.get("media") or {}).get("reddit_video") or {}
             furl = vid.get("fallback_url")
             if furl:
-                clean = furl.split("?")[0]
-                urls.append(clean)
+                # Keep the full URL including ?source=fallback — stripping it
+                # can cause some CDN nodes to return audio-only streams.
+                urls.append(furl)
                 print(f"[Reddit] ups={post.get('ups',0):>6}  {post.get('title','')[:50]}")
         print(f"[Reddit] {len(urls)} video URL(s) from r/{subreddit}")
         return urls
@@ -331,13 +390,15 @@ async def fetch_fresh_reddit_video_urls(subreddit: str) -> list[str]:
     all_urls = await fetch_reddit_video_urls(subreddit)
     if not all_urls:
         return []
+    # Deduplicate using the clean URL (no query params) as the Redis key
     fresh = []
     async with httpx.AsyncClient(timeout=10) as client:
         for url in all_urls:
-            if not await video_url_is_seen(client, url):
+            cache_key = url.split("?")[0]
+            if not await video_url_is_seen(client, cache_key):
                 fresh.append(url)
             else:
-                print(f"[Redis] skip seen: {url}")
+                print(f"[Redis] skip seen: {cache_key}")
     print(f"[Reddit/Redis] {len(fresh)} fresh URL(s)")
     return fresh
 
@@ -359,7 +420,7 @@ def get_video_duration(path: str) -> float:
 
 
 async def download_reddit_video(url: str, dest_path: str) -> bool:
-    """Stream-download a Reddit mp4 straight to disk — no in-memory buffering."""
+    """Stream-download a Reddit mp4 straight to disk."""
     try:
         async with httpx.AsyncClient(
             timeout=60, headers=REDDIT_HEADERS, follow_redirects=True
@@ -380,21 +441,28 @@ async def download_reddit_video(url: str, dest_path: str) -> bool:
 def extract_last_n_seconds(
     input_path: str, output_path: str, clip_seconds: float
 ) -> bool:
-    """Extract the last N seconds, scale/crop to WIDTHxHEIGHT, strip audio."""
+    """
+    Extract the last N seconds, force-scale/crop to WIDTHxHEIGHT,
+    re-encode to h264 yuv420p (normalises any codec Reddit might use),
+    strip audio.
+    """
     duration = get_video_duration(input_path)
     if duration <= 0:
+        print(f"[ffmpeg] Could not read duration: {input_path}")
         return False
     start = max(0.0, duration - clip_seconds)
     vf = (
         f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-        f"crop={WIDTH}:{HEIGHT}"
+        f"crop={WIDTH}:{HEIGHT},"
+        f"format=yuv420p"          # normalise pixel format explicitly
     )
     cmd = [
         "ffmpeg", "-y",
         "-ss", str(start),
         "-i", input_path,
         "-t", str(clip_seconds),
-        "-vf", vf, "-an",
+        "-vf", vf,
+        "-an",
         "-c:v", "libx264", "-preset", "fast", "-crf", "23",
         output_path,
     ]
@@ -402,13 +470,26 @@ def extract_last_n_seconds(
     if r.returncode != 0:
         print(f"[ffmpeg] extract error:\n{r.stderr[-400:]}")
         return False
+
+    # Quick sanity check — make sure output has a video stream
+    probe_cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v",
+        "-show_entries", "stream=codec_name,pix_fmt",
+        "-of", "default=noprint_wrappers=1",
+        output_path,
+    ]
+    probe = subprocess.run(probe_cmd, capture_output=True, text=True)
+    if "codec_name" not in probe.stdout:
+        print(f"[ffmpeg] extracted clip has no video stream! {probe.stdout}")
+        return False
+
+    print(f"[ffmpeg] clip OK ({duration:.1f}s → last {clip_seconds}s): {probe.stdout.strip()}")
     return True
 
 
 def concat_and_trim_clips(
     clip_paths: list[str], target_duration: float, output_path: str
 ) -> bool:
-    """Concatenate clips then hard-trim to target_duration. Pure ffmpeg."""
     if not clip_paths:
         return False
     list_path   = output_path + "_list.txt"
@@ -439,30 +520,7 @@ def concat_and_trim_clips(
     return True
 
 
-def composite_overlay_onto_bg(
-    bg_path: str, overlay_path: str, output_path: str
-) -> bool:
-    """
-    Composite the RGBA overlay video onto the background using ffmpeg's
-    overlay filter.  Zero Python memory for frames — all done in C.
-    """
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", bg_path,
-        "-i", overlay_path,
-        "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-        "-an",
-        output_path,
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        print(f"[ffmpeg] composite error:\n{r.stderr[-400:]}")
-        return False
-    return True
-
-
-# ─── Background clip preparation (sequential — low memory) ───────────────────
+# ─── Background clip preparation ─────────────────────────────────────────────
 
 async def prepare_background_clips(
     video_urls: list[str],
@@ -470,10 +528,6 @@ async def prepare_background_clips(
     total_needed_seconds: float,
     tmp_dir: str,
 ) -> list[str]:
-    """
-    Download and clip videos one at a time.  Each raw download is deleted
-    immediately after its clip is extracted so disk + RAM stay minimal.
-    """
     clip_paths: list[str] = []
     accumulated = 0.0
     loop = asyncio.get_event_loop()
@@ -491,7 +545,7 @@ async def prepare_background_clips(
         success = await loop.run_in_executor(
             None, extract_last_n_seconds, raw_path, clip_path, clip_seconds
         )
-        try: os.remove(raw_path)   # delete raw file immediately
+        try: os.remove(raw_path)
         except Exception: pass
 
         if success and os.path.exists(clip_path):
@@ -564,39 +618,7 @@ async def send_video_to_telegram(video_path: str):
     return resp.status_code, resp.text
 
 
-# ─── Plain fallback (no background video) ────────────────────────────────────
-
-def create_video_plain(
-    words: list[str], wpm: int, output_path: str, lang: str = "en"
-) -> bool:
-    """Stream plain black-background frames through ffmpeg pipe — minimal RAM."""
-    font            = find_font(FONT_SIZE, lang)
-    frames_per_word = max(1, round(FPS * 60.0 / wpm))
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-s", f"{WIDTH}x{HEIGHT}", "-pix_fmt", "rgb24",
-        "-r", str(FPS), "-i", "pipe:0",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-        output_path,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
-        for word in words:
-            img  = Image.new("RGB", (WIDTH, HEIGHT), BG_COLOR)
-            draw = ImageDraw.Draw(img)
-            bb   = draw.textbbox((0, 0), word, font=font)
-            tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            draw.text(((WIDTH - tw) // 2, (HEIGHT - th) // 2), word, font=font, fill=TEXT_COLOR)
-            raw = img.tobytes()
-            for _ in range(frames_per_word):
-                proc.stdin.write(raw)
-        proc.stdin.close()
-        proc.wait()
-    except BrokenPipeError:
-        proc.wait()
-    return proc.returncode == 0
-
+# ─── Fallback processor ───────────────────────────────────────────────────────
 
 async def process_essay_fallback(
     words_text: str, rate: int, audio: bool,
@@ -658,16 +680,16 @@ async def process_full(
         await process_essay_fallback(words_text, rate, audio, phrase_mode, audio_lang, display_lang)
         return
 
-    # ── 2. Mark as seen in Redis ──────────────────────────────────────────────
+    # ── 2. Mark as seen (using clean URL without query params as key) ─────────
     try:
         async with httpx.AsyncClient(timeout=10) as rc:
-            await mark_video_urls_seen(rc, fresh_urls)
+            await mark_video_urls_seen(rc, [u.split("?")[0] for u in fresh_urls])
     except Exception as e:
         print(f"[Redis] mark-seen failed (non-fatal): {e}")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
 
-        # ── 3. Download + clip sequentially (low memory) ──────────────────────
+        # ── 3. Download + clip sequentially ───────────────────────────────────
         clip_paths = await prepare_background_clips(
             fresh_urls, clip_seconds, total_seconds, tmp_dir
         )
@@ -676,39 +698,32 @@ async def process_full(
             await process_essay_fallback(words_text, rate, audio, phrase_mode, audio_lang, display_lang)
             return
 
-        # ── 4. Concat + hard-trim background to exact duration ────────────────
+        # ── 4. Concat + trim background to exact text duration ────────────────
         bg_path = os.path.join(tmp_dir, "background.mp4")
         if not concat_and_trim_clips(clip_paths, total_seconds, bg_path):
             print("[/full] BG assembly failed → plain fallback")
             await process_essay_fallback(words_text, rate, audio, phrase_mode, audio_lang, display_lang)
             return
 
-        # ── 5. Render overlay video (pipe-streamed, ~0 frame RAM) ─────────────
-        overlay_path = os.path.join(tmp_dir, "overlay.mp4")
-        loop = asyncio.get_event_loop()
-        ok = await loop.run_in_executor(
-            None, create_overlay_video, display_units, rate, overlay_path, display_lang
-        )
-        if not ok:
-            print("[/full] Overlay render failed → plain fallback")
-            await process_essay_fallback(words_text, rate, audio, phrase_mode, audio_lang, display_lang)
-            return
-
-        # ── 6. Composite overlay onto background (pure ffmpeg, zero frame RAM) ─
+        # ── 5. Single-pass: pipe RGBA overlay into ffmpeg alongside bg video ──
+        #    (No intermediate overlay file — alpha is preserved in the pipe)
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
             silent_path = tmp.name
         final_path = silent_path
 
         try:
+            loop = asyncio.get_event_loop()
             ok = await loop.run_in_executor(
-                None, composite_overlay_onto_bg, bg_path, overlay_path, silent_path
+                None,
+                composite_video_single_pass,
+                bg_path, display_units, rate, silent_path, display_lang,
             )
             if not ok:
                 print("[/full] Composite failed → plain fallback")
                 await process_essay_fallback(words_text, rate, audio, phrase_mode, audio_lang, display_lang)
                 return
 
-            # ── 7. Add TTS audio ──────────────────────────────────────────────
+            # ── 6. Add TTS audio if requested ─────────────────────────────────
             if audio:
                 final_path = await loop.run_in_executor(
                     None, apply_audio_if_requested,
@@ -725,7 +740,7 @@ async def process_full(
             for p in {silent_path, final_path}:
                 try: os.remove(p)
                 except Exception: pass
-        # tmp_dir auto-cleaned: all clips, bg, overlay deleted
+        # tmp_dir auto-cleaned: clips + bg deleted
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
